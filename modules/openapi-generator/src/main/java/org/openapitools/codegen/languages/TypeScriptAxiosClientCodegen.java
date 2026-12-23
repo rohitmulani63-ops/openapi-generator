@@ -33,6 +33,7 @@ import org.openapitools.codegen.utils.ModelUtils;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -93,7 +94,9 @@ public class TypeScriptAxiosClientCodegen extends AbstractTypeScriptClientCodege
         // at the moment
         importMapping.clear();
 
-        reservedWords.add("options");
+        // used by the generated API functions, a param with the same name would clash with them
+        reservedWords.addAll(Arrays.asList("axios", "baseOptions", "basePath", "configuration", "globalAxios",
+                "headersFromBaseOptions", "operationServerMap", "options"));
 
         outputFolder = "generated-code/typescript-axios";
         embeddedTemplateDir = templateDir = "typescript-axios";
@@ -142,6 +145,11 @@ public class TypeScriptAxiosClientCodegen extends AbstractTypeScriptClientCodege
     @Override
     public void processOpts() {
         super.processOpts();
+
+        // basePath and axios only clash if every param is a separate argument
+        if (additionalProperties.containsKey(USE_SINGLE_REQUEST_PARAMETER) && convertPropertyToBoolean(USE_SINGLE_REQUEST_PARAMETER)) {
+            reservedWords.removeAll(Arrays.asList("axios", "basePath"));
+        }
         tsModelPackage = modelPackage.replaceAll("\\.", "/");
         String tsApiPackage = apiPackage.replaceAll("\\.", "/");
 
