@@ -1,0 +1,167 @@
+name: spec null check
+
+on:
+  push:
+    branches:
+      - ci-check/spec-null-1
+
+permissions:
+  contents: read
+
+jobs:
+  spec-null:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: 7.28.0
+      JAR_SHA1: a10cb96f3df8ce586151cb1dc8d6b00d566a0a8a
+      SPECS: https://raw.githubusercontent.com/exa-labs/openapi-spec/dfbf32a414c56a7f7728cd822d34236630828810
+    steps:
+      - name: Download the released generator and the two files
+        run: |
+          curl -fsSL -o cli.jar "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/$VERSION/openapi-generator-cli-$VERSION.jar"
+          echo "$JAR_SHA1  cli.jar" | sha1sum -c -
+          curl -fsSL -o A.yaml "$SPECS/exa-openapi-spec.yaml"
+          curl -fsSL -o B.yaml "$SPECS/exa-websets-spec.yaml"
+          echo "b2625dc7cb1ebb82c575b3ebc1ccc6f8b4a88a1341fbc2cad7cd75390f0ca774  A.yaml" | sha256sum -c -
+          echo "072d79e0471b5f8b530740f587a5b192a7955391b244aa7d4e4872ec7cba5157  B.yaml" | sha256sum -c -
+          echo "generator $(java -jar cli.jar version)"
+          java -version
+          python3 --version
+
+      - name: Make C, which is A with only nextCursor of ListWebsetsResponse changed
+        run: |
+          python3 - <<'EOF'
+          text = open("A.yaml", encoding="utf-8").read()
+          start = text.index("\n    ListWebsetsResponse:\n")
+          old = (
+              "        nextCursor:\n"
+              "          type: string\n"
+              "          description: The cursor to paginate through the next set of results\n"
+              "          nullable: true\n"
+          )
+          new = (
+              "        nextCursor:\n"
+              "          anyOf:\n"
+              "            - type: string\n"
+              "            - type: \"null\"\n"
+              "          description: The cursor to paginate through the next set of results\n"
+          )
+          at = text.index(old, start)
+          assert at - start < 600, "nextCursor is not in ListWebsetsResponse"
+          open("C.yaml", "w", encoding="utf-8").write(text[:at] + new + text[at + len(old):])
+          EOF
+          diff A.yaml C.yaml || true
+          for s in A B C; do
+            echo "$s: $(head -n 1 "$s.yaml"), nullable: true $(grep -c 'nullable: true' "$s.yaml" || true) times"
+          done
+
+      - name: Generate the clients
+        run: |
+          for s in A B C; do
+            for g in python typescript-axios kotlin; do
+              out="out/$s-$g"
+              if java -jar cli.jar generate -i "$s.yaml" -g "$g" -o "$out" > "$s-$g.log" 2>&1; then
+                echo "$s $g: generated, validation on"
+              else
+                echo "$s $g: stopped with validation on, the message:"
+                tail -n 40 "$s-$g.log"
+                echo "$s $g: trying again with --skip-validate-spec"
+                if java -jar cli.jar generate -i "$s.yaml" -g "$g" -o "$out" --skip-validate-spec > "$s-$g-skip.log" 2>&1; then
+                  echo "$s $g: generated with --skip-validate-spec"
+                else
+                  echo "$s $g: FAILED also with --skip-validate-spec"
+                  tail -n 40 "$s-$g-skip.log"
+                fi
+              fi
+            done
+          done
+
+      - name: Print the nextCursor line of ListWebsetsResponse
+        if: always()
+        run: |
+          missing=0
+          show() {
+            if line=$(grep -E "$3" <<< "$2"); then
+              echo "$1: $line"
+            else
+              echo "$1: NOT FOUND"
+              missing=1
+            fi
+          }
+          for s in A B C; do
+            py=$(cat "out/$s-python/openapi_client/models/list_websets_response.py" || true)
+            ts=$(sed -n '/^export interface ListWebsetsResponse {/,/^}/p' "out/$s-typescript-axios/api.ts" || true)
+            kt=$(find "out/$s-kotlin/src/main" -name ListWebsetsResponse.kt -exec cat {} + || true)
+            show "$s python" "$py" '^ +next_cursor:'
+            show "$s typescript-axios" "$ts" 'nextCursor'
+            show "$s kotlin" "$kt" 'va[lr] nextCursor'
+          done
+          exit "$missing"
+
+      - name: Read a last page (nextCursor null) with the Python clients
+        if: always()
+        run: |
+          cat > check.py <<'EOF'
+          import sys
+
+          name = sys.argv[1]
+          try:
+              import pydantic
+              from openapi_client.models.list_websets_response import ListWebsetsResponse
+          except Exception as e:
+              print(f"{name}: NOT TESTED, import failed: {type(e).__name__}: {e}")
+              sys.exit(0)
+
+          print(f"{name}: pydantic {pydantic.VERSION}, class from {ListWebsetsResponse.__module__}")
+          for label, cursor in (("text", "abc"), ("null", None)):
+              try:
+                  page = ListWebsetsResponse.from_dict({"data": [], "hasMore": False, "nextCursor": cursor})
+                  result = "parsed"
+                  print(f"{name} {label}: parsed, next_cursor = {page.next_cursor!r}")
+              except Exception as e:
+                  result = type(e).__name__
+                  print(f"{name} {label}: {type(e).__name__}: {e}")
+              with open("results.txt", "a") as f:
+                  f.write(f"{name} {label} {result}\n")
+          EOF
+          touch results.txt
+          for s in A B C; do
+            python3 -m venv "venv-$s"
+            "venv-$s/bin/pip" install -q --disable-pip-version-check -r "out/$s-python/requirements.txt"
+            PYTHONPATH="out/$s-python" "venv-$s/bin/python" check.py "$s"
+          done
+
+      - name: Compare
+        if: always()
+        run: |
+          sort results.txt
+          result() { grep "^$1 " results.txt | cut -d ' ' -f 3 || true; }
+          a=$(result "A null"); b=$(result "B null"); c=$(result "C null")
+          for s in A B C; do
+            if [ "$(result "$s text")" != "parsed" ]; then
+              echo "NOT PROVEN: $s does not read a normal text cursor, so its null result says nothing"
+              exit 1
+            fi
+          done
+          if [ -z "$a" ] || [ -z "$b" ] || [ -z "$c" ]; then
+            echo "NOT PROVEN: a result is missing"
+            exit 1
+          fi
+          if [ "$a" = "$b" ]; then
+            echo "SAME: A and B behave the same with null ($a), so there is no effect to show"
+            exit 1
+          fi
+          if [ "$a" != "ValidationError" ] || [ "$b" != "parsed" ]; then
+            echo "NOT AS EXPECTED: with null, A gives $a and B gives $b"
+            exit 1
+          fi
+          echo "DIFFERENT: with null, A gives $a and B gives $b"
+          if [ "$c" != "parsed" ]; then
+            echo "CAUSE NOT PROVEN: C gives $c, not the same as B"
+            exit 1
+          fi
+          echo "CAUSE: C, which is A with only that one field changed, gives $c like B"
