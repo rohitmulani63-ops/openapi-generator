@@ -269,6 +269,31 @@ public class TypeScriptAxiosClientCodegenTest {
                 "for (const [key, value] of Object.entries(filter)) {");
     }
 
+    @Test(description = "Params don't shadow the names that the generated functions use themselves")
+    public void testParamNamesDoNotClashWithGeneratedCode() throws Exception {
+        final File output = Files.createTempDirectory("typescript_axios_param_name_clash_").toFile();
+        output.deleteOnExit();
+
+        final CodegenConfigurator configurator = new CodegenConfigurator()
+                .setGeneratorName("typescript-axios")
+                .setInputSpec("src/test/resources/3_0/typescript-axios/param-name-clash.yaml")
+                .setOutputDir(output.getAbsolutePath().replace("\\", "/"));
+
+        final List<File> files = new DefaultGenerator().opts(configurator.toClientOptInput()).generate();
+        files.forEach(File::deleteOnExit);
+
+        Path api = Paths.get(output + "/api.ts");
+        TestUtils.assertFileContains(api,
+                "updateConfig: async (_configuration: string, _baseOptions?: string, _basePath?: string, _axios?: string, options: RawAxiosRequestConfig = {})",
+                // the names in the request stay the same
+                "localVarQueryParameter['configuration'] = _configuration;",
+                "localVarQueryParameter['baseOptions'] = _baseOptions;",
+                "localVarQueryParameter['basePath'] = _basePath;",
+                "localVarQueryParameter['axios'] = _axios;",
+                // and so do the model properties
+                "'configuration'?: string;");
+    }
+
     @Test(description = "Verify multipart file arrays use repeated form fields")
     public void testMultipartFileArrayUsesRepeatedFormFields() throws Exception {
         final File output = Files.createTempDirectory("typescript_axios_multipart_file_array_").toFile();
