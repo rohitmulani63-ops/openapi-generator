@@ -269,6 +269,53 @@ public class TypeScriptAxiosClientCodegenTest {
                 "for (const [key, value] of Object.entries(filter)) {");
     }
 
+    @Test(description = "Params named configuration, baseOptions, basePath and axios don't clash with the generated code")
+    public void testParamNamesDoNotClashWithGeneratedCode() throws Exception {
+        final File output = Files.createTempDirectory("typescript_axios_param_name_clash_").toFile();
+        output.deleteOnExit();
+
+        final CodegenConfigurator configurator = new CodegenConfigurator()
+                .setGeneratorName("typescript-axios")
+                .setInputSpec("src/test/resources/3_0/typescript-axios/param-name-clash.yaml")
+                .setOutputDir(output.getAbsolutePath().replace("\\", "/"));
+
+        final List<File> files = new DefaultGenerator().opts(configurator.toClientOptInput()).generate();
+        files.forEach(File::deleteOnExit);
+
+        Path api = Paths.get(output + "/api.ts");
+        TestUtils.assertFileContains(api,
+                "updateConfig: async (_configuration: string, _baseOptions?: string, _basePath?: string, _axios?: string, options: RawAxiosRequestConfig = {})",
+                // the names in the request stay the same
+                "localVarQueryParameter['configuration'] = _configuration;",
+                "localVarQueryParameter['baseOptions'] = _baseOptions;",
+                "localVarQueryParameter['basePath'] = _basePath;",
+                "localVarQueryParameter['axios'] = _axios;",
+                // and so do the model properties
+                "'configuration'?: string;");
+    }
+
+    @Test(description = "basePath and axios keep their names with useSingleRequestParameter, as nothing clashes there")
+    public void testParamNamesWithSingleRequestParameter() throws Exception {
+        final File output = Files.createTempDirectory("typescript_axios_param_name_clash_single_").toFile();
+        output.deleteOnExit();
+
+        final CodegenConfigurator configurator = new CodegenConfigurator()
+                .setGeneratorName("typescript-axios")
+                .setInputSpec("src/test/resources/3_0/typescript-axios/param-name-clash.yaml")
+                .addAdditionalProperty(TypeScriptAxiosClientCodegen.USE_SINGLE_REQUEST_PARAMETER, true)
+                .setOutputDir(output.getAbsolutePath().replace("\\", "/"));
+
+        final List<File> files = new DefaultGenerator().opts(configurator.toClientOptInput()).generate();
+        files.forEach(File::deleteOnExit);
+
+        Path api = Paths.get(output + "/api.ts");
+        TestUtils.assertFileContains(api,
+                "readonly _configuration: string",
+                "readonly _baseOptions?: string",
+                "readonly basePath?: string",
+                "readonly axios?: string");
+    }
+
     @Test(description = "Verify multipart file arrays use repeated form fields")
     public void testMultipartFileArrayUsesRepeatedFormFields() throws Exception {
         final File output = Files.createTempDirectory("typescript_axios_multipart_file_array_").toFile();
