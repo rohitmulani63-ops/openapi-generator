@@ -1,0 +1,106 @@
+name: axios reserved names check
+
+on:
+  push:
+    branches:
+      - 'ci-check/axios-names-*'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          java-version: 11
+          distribution: temurin
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Get Maven (the download server sometimes answers 429)
+        run: for i in 1 2 3 4 5 6; do ./mvnw --version && exit 0; sleep 60; done; exit 1
+
+      - name: Build the CLI
+        run: ./mvnw --no-snapshot-updates --batch-mode --quiet install -DskipTests -Dmaven.javadoc.skip=true -Dorg.slf4j.simpleLogger.defaultLogLevel=error
+
+      - name: Unit tests of typescript-axios
+        if: ${{ !cancelled() }}
+        run: ./mvnw --no-snapshot-updates --batch-mode -pl modules/openapi-generator test -Dtest=TypeScriptAxiosClientCodegenTest -Dorg.slf4j.simpleLogger.defaultLogLevel=error
+
+      - name: Docs and axios samples are up to date
+        if: ${{ !cancelled() }}
+        run: |
+          bash bin/utils/export_generator.sh typescript-axios
+          bash bin/generate-samples.sh bin/configs/typescript-axios*.yaml > /tmp/samples.log 2>&1 || { tail -50 /tmp/samples.log; exit 1; }
+          git status --porcelain
+          git --no-pager diff --stat
+          test -z "$(git status --porcelain)"
+
+      - name: Each name, one by one and as a single request object
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/names && cd /tmp/names
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund axios@1 typescript@5 @types/node@20
+          npm ls axios typescript
+          cat > run.js <<'EOF'
+          const [name, mode] = process.argv.slice(2);
+          const dir = `./${name}-${mode}`;
+          const source = require('fs').readFileSync(`${dir}/api.ts`, 'utf8');
+          const key = new RegExp(`\\b_${name}\\b`).test(source) ? `_${name}` : name;
+          const single = source.includes('requestParameters');
+          if (single !== (mode === 'single')) { console.log('  TEST ERROR: generated code is in the wrong mode'); process.exit(1); }
+          const axios = require('axios');
+          let seen;
+          const adapter = async (config) => {
+            seen = config.url;
+            return {data: null, status: 200, statusText: 'OK', headers: {}, config};
+          };
+          (async () => {
+            const {DefaultApi, DefaultApiFactory} = require(`${dir}/dist/api.js`);
+            const arg = mode === 'single' ? {[key]: 'VALUE'} : 'VALUE';
+            const want = `https://right.example/run?${name}=VALUE`;
+            let ok = true;
+            for (const [label, make] of [['class', (i) => new DefaultApi(undefined, 'https://right.example', i)],
+                                         ['factory', (i) => DefaultApiFactory(undefined, 'https://right.example', i)]]) {
+              seen = undefined;
+              let error = '';
+              try { await make(axios.create({adapter})).run(arg); } catch (e) { error = `${e.name}: ${e.message}`; }
+              if (seen !== want) ok = false;
+              console.log(`  ${label}: ts name ${key}, url ${seen} ${error}`);
+            }
+            process.exit(ok ? 0 : 1);
+          })().catch((e) => { console.log(`  ${e.name}: ${e.message}`); process.exit(1); });
+          EOF
+          failed=0
+          for name in configuration baseOptions basePath axios; do
+            for mode in positional single; do
+              dir="$name-$mode"
+              cat > "$dir.yaml" <<EOF
+          openapi: 3.0.1
+          info: {title: t, version: 1.0.0}
+          paths:
+            /run:
+              get:
+                operationId: run
+                parameters:
+                  - {name: $name, in: query, required: true, schema: {type: string}}
+                responses:
+                  '200': {description: OK}
+          EOF
+              option=(); if [ "$mode" = single ]; then option=(--additional-properties=useSingleRequestParameter=true); fi
+              java -jar "$GITHUB_WORKSPACE/modules/openapi-generator-cli/target/openapi-generator-cli.jar" generate -g typescript-axios -i "$dir.yaml" -o "$dir" "${option[@]}" > "$dir.log" 2>&1 || { tail -30 "$dir.log"; exit 1; }
+              echo "== $dir"
+              if npx tsc --target ES2020 --module commonjs --moduleResolution node --lib es2020,dom --types node --noImplicitAny --skipLibCheck --outDir "$dir/dist" "$dir/index.ts"; then echo "  types: ok"; else echo "  types: FAIL"; failed=$((failed+1)); fi
+              if node run.js "$name" "$mode"; then echo "  run: ok"; else echo "  run: FAIL"; failed=$((failed+1)); fi
+            done
+          done
+          echo "failed: $failed of 16"
+          test "$failed" -eq 0
