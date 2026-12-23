@@ -115,6 +115,9 @@ These options may be applied as additional-properties (cli) or configOptions (pl
 <ul class="column-ul">
 <li>abstract</li>
 <li>await</li>
+<li>axios</li>
+<li>baseOptions</li>
+<li>basePath</li>
 <li>boolean</li>
 <li>break</li>
 <li>byte</li>
@@ -122,6 +125,7 @@ These options may be applied as additional-properties (cli) or configOptions (pl
 <li>catch</li>
 <li>char</li>
 <li>class</li>
+<li>configuration</li>
 <li>const</li>
 <li>continue</li>
 <li>debugger</li>
@@ -140,8 +144,10 @@ These options may be applied as additional-properties (cli) or configOptions (pl
 <li>for</li>
 <li>formParams</li>
 <li>function</li>
+<li>globalAxios</li>
 <li>goto</li>
 <li>headerParams</li>
+<li>headersFromBaseOptions</li>
 <li>if</li>
 <li>implements</li>
 <li>import</li>
@@ -154,6 +160,7 @@ These options may be applied as additional-properties (cli) or configOptions (pl
 <li>native</li>
 <li>new</li>
 <li>null</li>
+<li>operationServerMap</li>
 <li>options</li>
 <li>package</li>
 <li>private</li>
