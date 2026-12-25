@@ -1,0 +1,27 @@
+openapi: 3.0.3
+info:
+  title: Number enums with and without fractions
+  version: 1.0.0
+paths: {}
+components:
+  schemas:
+    WholeFirst:
+      type: number
+      enum:
+        - 1
+        - 0.5
+    SmallExponent:
+      type: number
+      format: double
+      enum:
+        - 1.0e-7
+    WholeNumbers:
+      type: number
+      enum:
+        - 1
+        - 2.0
+    Integers:
+      type: integer
+      enum:
+        - 1
+        - -2

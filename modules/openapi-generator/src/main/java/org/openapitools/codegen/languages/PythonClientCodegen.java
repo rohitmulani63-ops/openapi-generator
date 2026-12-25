@@ -30,12 +30,14 @@ import org.openapitools.codegen.model.ModelMap;
 import org.openapitools.codegen.model.ModelsMap;
 import org.openapitools.codegen.model.OperationsMap;
 import org.openapitools.codegen.model.WebhooksMap;
+import org.openapitools.codegen.utils.EnumUtils;
 import org.openapitools.codegen.utils.ModelUtils;
 import org.openapitools.codegen.utils.ProcessUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -759,6 +761,9 @@ public class PythonClientCodegen extends AbstractPythonCodegen implements Codege
         for (ModelsMap modelsMap : objs.values()) {
             for (ModelMap modelMap : modelsMap.getModels()) {
                 CodegenModel model = modelMap.getModel();
+                if (model != null && model.isEnum && model.allowableValues != null) {
+                    configureFloatEnum(model);
+                }
                 if (model == null || hasOneOf(model) || hasAnyOf(model)) {
                     continue;
                 }
@@ -822,6 +827,28 @@ public class PythonClientCodegen extends AbstractPythonCodegen implements Codege
             }
         }
         return processed;
+    }
+
+    /**
+     * Number enums are int enums by default, and int cuts off a fraction,
+     * so one value with a fraction makes it a float enum.
+     */
+    private static void configureFloatEnum(CodegenModel model) {
+        if (model.vendorExtensions.get(CodegenConstants.X_PY_ENUM_TYPE) == null
+                && EnumUtils.getEnumVars(model.allowableValues).stream()
+                        .anyMatch(enumVar -> hasFraction(String.valueOf(enumVar.getEnumValue())))) {
+            model.vendorExtensions.put(CodegenConstants.X_PY_ENUM_TYPE, "float");
+            model.vendorExtensions.put(CodegenConstants.X_PY_ENUM_IS_FLOAT, true);
+        }
+    }
+
+    private static boolean hasFraction(String value) {
+        try {
+            BigDecimal number = new BigDecimal(value);
+            return number.scale() > 0 && number.stripTrailingZeros().scale() > 0;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private void configurePublicNameInputs(List<CodegenProperty> properties) {

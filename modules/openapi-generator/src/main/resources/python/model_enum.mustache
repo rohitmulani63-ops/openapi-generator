@@ -20,6 +20,21 @@ class {{classname}}({{vendorExtensions.x-py-enum-type}}, Enum):
     {{{name}}} = {{{value}}}
     {{/enumVars}}
 
+    {{#vendorExtensions.x-py-enum-is-float}}
+    def __new__(cls, value: float) -> Self:
+        """Keep the value as it is in the OpenAPI document, 1 does not become 1.0"""
+        member = float.__new__(cls, value)
+        member._value_ = value
+        return member
+
+    @classmethod
+    def _missing_(cls, value: object) -> Self | None:
+        """A number can come as a string, "1" is found too"""
+        if isinstance(value, (str, bytes)):
+            return cls(float(value))
+        return None
+
+    {{/vendorExtensions.x-py-enum-is-float}}
     @classmethod
     def from_json(cls, json_str: str) -> Self:
         """Create an instance of {{classname}} from a JSON string"""

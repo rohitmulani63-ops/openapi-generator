@@ -436,6 +436,13 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(d5.model_fields_set, {'value', 'str_value'})
         self.assertEqual(d5.to_json(), '{"value": 1, "str_value": null}')
 
+    def test_number_enum_keeps_fractions(self):
+        self.assertEqual([member.value for member in petstore_api.Type], [2.0, 1.0, 0.5, 0.25])
+        pony = petstore_api.PonySizes.from_json('{"type": 0.25}')
+        assert pony is not None
+        self.assertEqual(pony.type, petstore_api.Type.NUMBER_0_DOT_25)
+        self.assertEqual(pony.to_json(), '{"type": 0.25}')
+
     def test_valdiator(self):
         # test regular expression
         a = petstore_api.FormatTest(number=123.45, byte=bytes("string", 'utf-8'), date=date(2013, 9, 17), password="testing09876")

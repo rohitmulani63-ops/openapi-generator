@@ -1021,6 +1021,19 @@ public class PythonClientCodegenTest {
         Assert.assertEquals(codegen.toEnumValue("1", "int"), "1");
     }
 
+    @Test(description = "Number enums with fractions are float enums")
+    public void testNumberEnumsWithFractions() throws IOException {
+        String output = generateFiles(new PythonClientCodegen(), "src/test/resources/3_0/python/enum-number-fractions.yaml");
+        Path models = Paths.get(output, "openapi_client", "models");
+
+        assertFileContains(models.resolve("whole_first.py"), "class WholeFirst(float, Enum):", "member._value_ = value", "return cls(float(value))");
+        assertFileContains(models.resolve("small_exponent.py"), "class SmallExponent(float, Enum):");
+        for (String wholeNumbers : List.of("whole_numbers.py", "integers.py")) {
+            assertFileContains(models.resolve(wholeNumbers), "(int, Enum):");
+            TestUtils.assertFileNotContains(models.resolve(wholeNumbers), "def __new__");
+        }
+    }
+
     @Test
     public void testHandleNoApis() throws IOException {
         File output = Files.createTempDirectory("test").toFile().getCanonicalFile();

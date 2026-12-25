@@ -18,7 +18,7 @@ from enum import Enum
 from typing_extensions import Self
 
 
-class Type(int, Enum):
+class Type(float, Enum):
     """
     Type
     """
@@ -30,6 +30,19 @@ class Type(int, Enum):
     NUMBER_1_DOT_0 = 1.0
     NUMBER_0_DOT_5 = 0.5
     NUMBER_0_DOT_25 = 0.25
+
+    def __new__(cls, value: float) -> Self:
+        """Keep the value as it is in the OpenAPI document, 1 does not become 1.0"""
+        member = float.__new__(cls, value)
+        member._value_ = value
+        return member
+
+    @classmethod
+    def _missing_(cls, value: object) -> Self | None:
+        """A number can come as a string, "1" is found too"""
+        if isinstance(value, (str, bytes)):
+            return cls(float(value))
+        return None
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:
