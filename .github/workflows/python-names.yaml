@@ -1,0 +1,222 @@
+name: python download names check
+
+on:
+  push:
+    branches:
+      - ci-check/python-download-names-2
+
+permissions:
+  contents: read
+
+env:
+  # master, the code from before the change
+  OLD_SHA: bd6ab8a7ef229d4f08a193738ce0496e04bc40f7
+
+jobs:
+  samples:
+    name: the samples are what the generator writes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          java-version: 11
+          distribution: temurin
+      - name: Get Maven (the download server sometimes answers 429)
+        run: for i in 1 2 3 4 5 6; do ./mvnw --version && exit 0; sleep 60; done; exit 1
+      - name: Build the CLI
+        run: ./mvnw --no-snapshot-updates --batch-mode --quiet install -DskipTests -Dmaven.javadoc.skip=true -Dorg.slf4j.simpleLogger.defaultLogLevel=error
+      - name: Put the old client into the 10 samples, then generate them again
+        run: |
+          for f in $(git ls-files 'samples/**/api_client.py' | grep -E 'petstore/python/|petstore/python-(aiohttp|lazyImports|httpx|httpx-sync|httpx2|httpx2-sync)/|echo_api/python/|echo_api/python-disallow|python-legacy-model-dictionaries/'); do
+            git show "$OLD_SHA:$f" > "$f"
+          done
+          git status --porcelain
+          test "$(git status --porcelain | wc -l)" = 10
+          bash bin/generate-samples.sh bin/configs/python.yaml bin/configs/python-{aiohttp,lazyImports,httpx,httpx-sync,httpx2,httpx2-sync,echo-api,echo-api-disallowAdditionalPropertiesIfNotPresent-true,legacy-model-dictionaries}.yaml > /tmp/samples.log 2>&1 || { tail -50 /tmp/samples.log; exit 1; }
+          git status --porcelain
+          git --no-pager diff --stat
+          test -z "$(git status --porcelain)"
+
+  tests:
+    name: ${{ matrix.code }} code, Python ${{ matrix.python }}, ${{ matrix.sample }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        code: [new]
+        python: ['3.11', '3.15']
+        sample: [python, python-aiohttp, python-httpx, python-lazyImports]
+        include:
+          - {os: ubuntu-24.04, code: old, python: '3.13', sample: python}
+          - {os: windows-2025, code: old, python: '3.13', sample: python}
+          - {os: windows-2025, code: new, python: '3.13', sample: python}
+    env:
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+        working-directory: samples/openapi3/client/petstore/${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Put the old client back on the runner
+        if: matrix.code == 'old'
+        run: |
+          git show "$OLD_SHA:samples/openapi3/client/petstore/python/petstore_api/api_client.py" > petstore_api/api_client.py
+          git --no-pager diff --stat
+      - run: pip install -r requirements.txt -r test-requirements.txt
+      - name: The names, one by one
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          python --version
+          cat > names_check.py <<'EOF'
+          import os, sys, tempfile, time
+          sys.path.insert(0, os.getcwd())
+          import petstore_api
+          from petstore_api.api_client import ApiClient
+
+          # header value, result with the old code, result with the new code:
+          # a name, TEMP (the temporary name) or the error that the call ends in
+          TEMP = object()
+          WINDOWS = os.name == 'nt'
+          CASES = [
+              ('attachment; filename="report.pdf"', 'report.pdf', 'report.pdf'),
+              ('attachment; filename=report.pdf', 'report.pdf', 'report.pdf'),
+              ("attachment; filename='report.pdf'", 'report.pdf', 'report.pdf'),
+              ('attachment; filename="my report.pdf"', 'my', 'my report.pdf'),
+              ("attachment; filename='my report.pdf'", 'my', 'my report.pdf'),
+              ('attachment; filename="it\'s.txt"', 'it', "it's.txt"),
+              ('attachment; filename="a;b.txt"', 'a;b.txt', 'a;b.txt'),
+              ('attachment; filename="\u0645\u0644\u0641 1.pdf"', '\u0645\u0644\u0641', '\u0645\u0644\u0641 1.pdf'),
+              ('attachment; filename=report.pdf; size=3', 'report.pdf;', 'report.pdf'),
+              ('attachment; filename=report.pdf; filename*=UTF-8\'\'report.pdf', 'report.pdf;', 'report.pdf'),
+              ('attachment; filename=a;b.txt', 'a;b.txt', 'a;b.txt'),
+              ('attachment; filename=my report.pdf', 'my', 'my'),
+              ('attachment; filename="report.pdf', 'report.pdf', 'report.pdf'),
+              ('attachment; filename="report.pdf "', 'report.pdf', 'report.pdf'),
+              ('attachment; FileName="report.pdf"', AssertionError, 'report.pdf'),
+              ('attachment; filename="a b.txt"; filename*=UTF-8\'\'c.txt', 'a', 'a b.txt'),
+              ('attachment; filename*=UTF-8\'\'c.txt; filename="a b.txt"', 'a', 'a b.txt'),
+              ('attachment; filename*=UTF-8\'\'c.txt', AssertionError, TEMP),
+              ('inline', AssertionError, TEMP),
+              ('attachment', AssertionError, TEMP),
+              ('attachment; filename=""', AssertionError, TEMP),
+              ('attachment; filename=', AssertionError, TEMP),
+              ('attachment; filename=" "', AssertionError, TEMP),
+              ('attachment; filename=;', ';', TEMP),
+              ('attachment; filename=".."', TEMP, TEMP),
+              ('attachment; filename=".. "', TEMP, TEMP),
+              ('attachment; filename="../../x.txt"', 'x.txt', 'x.txt'),
+              ('attachment; filename="../../x y.txt"', 'x', 'x y.txt'),
+              ('attachment; filename="/etc/x.txt"', 'x.txt', 'x.txt'),
+              ('attachment; filename="a/.. "', TEMP, TEMP),
+              ('attachment; filename="my folder/"', 'my', TEMP),
+              ('attachment; filename="my 24/12/2026.pdf"', 'my', '2026.pdf'),
+              ('attachment; filename="my \\"big\\" report.pdf"', 'my', TEMP if WINDOWS else 'my \\'),
+              ('attachment; filename="..%2F..%2Fx.txt"', '..%2F..%2Fx.txt', '..%2F..%2Fx.txt'),
+              ('attachment; filename="..\\x.txt"', 'x.txt' if WINDOWS else '..\\x.txt', 'x.txt' if WINDOWS else '..\\x.txt'),
+              ('attachment; filename="C:\\d\\x y.txt"', 'x' if WINDOWS else 'C:\\d\\x', 'x y.txt' if WINDOWS else 'C:\\d\\x y.txt'),
+              ('attachment; filename="What is this?.pdf"', 'What', 'What is this_.pdf' if WINDOWS else 'What is this?.pdf'),
+              ('attachment; filename="Report 10:30.pdf"', 'Report', 'Report 10_30.pdf' if WINDOWS else 'Report 10:30.pdf'),
+              ('attachment; filename=\'a"b c.pdf\'', 'a', 'a_b c.pdf' if WINDOWS else 'a"b c.pdf'),
+              # too long for the system: was cut at the space before, is an error now, as it always was without a space
+              ('attachment; filename="' + 'x' * 300 + '.pdf"', OSError, OSError),
+              ('attachment; filename="my ' + 'x' * 300 + '.pdf"', 'my', OSError),
+              ('attachment; filename="' + '\u0645' * 100 + ' ' + '\u0645' * 40 + '.pdf"', '\u0645' * 100, '\u0645' * 100 + ' ' + '\u0645' * 40 + '.pdf' if WINDOWS else OSError),
+              ('attachment; filename="x\0y z.pdf"', ValueError, 'x_y z.pdf' if WINDOWS else ValueError),
+              ('attachment; filename=""; filename="y.pdf"', 'y.pdf', 'y.pdf'),
+              ('attachment; filename=" "; filename="y.pdf"', 'y.pdf', 'y.pdf'),
+              ('attachment; filename="  my report.pdf"', AssertionError, 'my report.pdf'),
+              # not a text
+              (None, TEMP, TEMP),
+              (b'attachment; filename="a.pdf"', TypeError, TypeError),
+          ]
+
+          # headers of several MB: name with the new code, each one within 10 seconds
+          HUGE = [
+              ('unclosed quote', 'attachment; filename="' + 'a ' * 2500000, 'a'),
+              ('only spaces', 'attachment; filename="' + ' ' * 5000000 + '"', TEMP),
+              ('only semicolons', 'attachment; filename=' + ';' * 5000000, TEMP),
+              ('many empty names', 'attachment; ' + 'filename="" ' * 400000, TEMP),
+          ]
+
+          class Response:
+              data = b'data'
+              def __init__(self, value):
+                  self.headers = {'Content-Disposition': value}
+
+          def call(value, folder):
+              client = ApiClient(petstore_api.Configuration())
+              client.configuration.temp_folder_path = folder
+              return client._ApiClient__deserialize_file(Response(value))
+
+          bad = 0
+          for value, old, new in CASES:
+              want = new if os.environ['CODE'] == 'new' else old
+              with tempfile.TemporaryDirectory() as folder:
+                  try:
+                      path = call(value, folder)
+                      got = os.path.basename(path)
+                      inside = os.path.dirname(os.path.realpath(path)) == os.path.realpath(folder)
+                      right = inside and os.listdir(folder) == [got] and (got.startswith('tmp') if want is TEMP else got == want)
+                      with open(path, 'rb') as f:
+                          right = right and f.read() == b'data'
+                  except (AssertionError, TypeError, ValueError, OSError) as e:
+                      got, right = f'{type(e).__name__}: {e}', isinstance(want, type) and isinstance(e, want)
+              bad += not right
+              print('ok  ' if right else 'BAD ', repr(value), '->', repr(got))
+
+          # something that can't be overwritten has the same name: an error, with the old and the new code
+          with tempfile.TemporaryDirectory() as folder:
+              os.mkdir(os.path.join(folder, 'report.pdf'))
+              try:
+                  got, right = call('attachment; filename="report.pdf"', folder), False
+              except OSError as e:
+                  got, right = type(e).__name__, True
+              bad += not right
+              print('ok  ' if right else 'BAD ', 'name is taken ->', got)
+
+          huge = HUGE if os.environ['CODE'] == 'new' else []
+          for label, value, want in huge:
+              with tempfile.TemporaryDirectory() as folder:
+                  start = time.perf_counter()
+                  got = os.path.basename(call(value, folder))
+                  seconds = time.perf_counter() - start
+              right = seconds < 10 and (got.startswith('tmp') if want is TEMP else got == want)
+              bad += not right
+              print('ok  ' if right else 'BAD ', label, len(value), 'characters ->', got, f'{seconds:.2f} s')
+
+          print('cases:', len(CASES) + 1 + len(huge), 'not as expected:', bad)
+          sys.exit(1 if bad else 0)
+          EOF
+          python names_check.py
+      - name: The new tests of the sample (with the old client exactly the named ones must fail)
+        if: matrix.sample == 'python'
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          code=0
+          python -m pytest tests/test_deserialization.py -q -rA > tests.log 2>&1 || code=$?
+          tail -80 tests.log
+          if [ "$CODE" = new ]; then exit "$code"; fi
+          test "$code" = 1
+          grep -oE '^FAILED [^ ]+' tests.log | tr -d '\r' | sed 's/.*:://' | LC_ALL=C sort > failed.txt
+          printf '%s\n' test_deserialize_file_name_before_another_parameter test_deserialize_file_name_windows_does_not_allow test_deserialize_file_name_with_spaces test_deserialize_file_without_file_name | diff - failed.txt
+          echo "as expected"
+      - name: Types
+        if: matrix.code == 'new' && matrix.python == '3.11'
+        run: python -m mypy
