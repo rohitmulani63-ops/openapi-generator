@@ -1,0 +1,103 @@
+name: axios operation names check
+
+on:
+  push:
+    branches:
+      - 'ci-check/axios-names-7'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.code }} generator code
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [old, new]
+    env:
+      GENERATOR: modules/openapi-generator/src/main/java/org/openapitools/codegen/languages/TypeScriptAxiosClientCodegen.java
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-java@v6
+        with:
+          java-version: 11
+          distribution: temurin
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Which code
+        run: |
+          git log --format='%H %s' -3
+          if [ "${{ matrix.code }}" = old ]; then git checkout HEAD~2 -- "$GENERATOR"; fi
+          grep -n 'reservedWords.add' "$GENERATOR"
+
+      - name: Get Maven (the download server sometimes answers 429)
+        run: for i in 1 2 3 4 5 6; do ./mvnw --version && exit 0; sleep 60; done; exit 1
+
+      - name: Build the CLI
+        run: ./mvnw --no-snapshot-updates --batch-mode --quiet install -DskipTests -Dmaven.javadoc.skip=true -Dorg.slf4j.simpleLogger.defaultLogLevel=error
+
+      - name: Operation names, with separate arguments and as a single request object
+        run: |
+          mkdir -p /tmp/names && cd /tmp/names
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund axios@1 typescript@5 @types/node@20
+          npm ls axios typescript
+          cat > run.js <<'EOF'
+          const [dir, method] = process.argv.slice(2);
+          const axios = require('axios');
+          let seen;
+          const adapter = async (config) => {
+            seen = config.url;
+            return {data: null, status: 200, statusText: 'OK', headers: {}, config};
+          };
+          (async () => {
+            const {DefaultApi, DefaultApiFactory} = require(`./${dir}/dist/api.js`);
+            const arg = dir.endsWith('single') ? {id: 'VALUE'} : 'VALUE';
+            let ok = true;
+            for (const make of [(i) => new DefaultApi(undefined, 'https://right.example', i),
+                                (i) => DefaultApiFactory(undefined, 'https://right.example', i)]) {
+              seen = undefined;
+              let error = '';
+              try { await make(axios.create({adapter}))[method](arg); } catch (e) { error = `${e.name}: ${e.message}`; }
+              if (seen !== 'https://right.example/run?id=VALUE') ok = false;
+              console.log(`  request ${seen} ${error}`);
+            }
+            process.exit(ok ? 0 : 1);
+          })().catch((e) => { console.log(`  ${e.name}: ${e.message}`); process.exit(1); });
+          EOF
+          : > result.txt
+          for name in listPets baseOptions globalAxios headersFromBaseOptions operationServerMap configuration basePath axios; do
+            for mode in positional single; do
+              dir="$name-$mode"
+              cat > "$dir.yaml" <<EOF
+          openapi: 3.0.1
+          info: {title: t, version: 1.0.0}
+          paths:
+            /run:
+              get:
+                operationId: $name
+                parameters:
+                  - {name: id, in: query, required: true, schema: {type: string}}
+                responses:
+                  '200': {description: OK}
+          EOF
+              option=(); if [ "$mode" = single ]; then option=(--additional-properties=useSingleRequestParameter=true); fi
+              java -jar "$GITHUB_WORKSPACE/modules/openapi-generator-cli/target/openapi-generator-cli.jar" generate -g typescript-axios -i "$dir.yaml" -o "$dir" "${option[@]}" > "$dir.log" 2>&1 || { tail -30 "$dir.log"; exit 1; }
+              echo "== $dir"
+              method="$(sed -nE 's/^    public ([A-Za-z_]+)\(.*/\1/p' "$dir/api.ts")"
+              test -n "$method"
+              types=ok; npx tsc --target ES2020 --module commonjs --moduleResolution node --lib es2020,dom --types node --noImplicitAny --skipLibCheck --outDir "$dir/dist" "$dir/index.ts" || types=BROKEN
+              run=ok; node run.js "$dir" "$method" || run=BROKEN
+              echo "$dir: method $method, types $types, run $run" >> result.txt
+            done
+          done
+          echo "RESULT ${{ matrix.code }}"
+          cat result.txt
