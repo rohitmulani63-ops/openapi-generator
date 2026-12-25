@@ -1,0 +1,366 @@
+name: axios template names check
+
+on:
+  push:
+    branches:
+      - 'ci-check/axios-names-9'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.code }} generator code
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [old, new]
+    env:
+      TEMPLATES: modules/openapi-generator/src/main/resources/typescript-axios
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-java@v6
+        with:
+          java-version: 11
+          distribution: temurin
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Which code
+        run: |
+          git log --format='%H %s' -3
+          if [ "${{ matrix.code }}" = old ]; then git checkout HEAD~2 -- "$TEMPLATES"; fi
+          grep -c localVarConfiguration "$TEMPLATES/apiInner.mustache" || true
+
+      - name: Get Maven (the download server sometimes answers 429)
+        run: for i in 1 2 3 4 5 6; do ./mvnw --version && exit 0; sleep 60; done; exit 1
+
+      - name: Build the CLI
+        run: ./mvnw --no-snapshot-updates --batch-mode --quiet install -DskipTests -Dmaven.javadoc.skip=true -Dorg.slf4j.simpleLogger.defaultLogLevel=error
+
+      - name: Unit tests of typescript-axios (with the old templates exactly the new and the changed test must fail)
+        if: ${{ !cancelled() }}
+        run: |
+          code=0
+          ./mvnw --no-snapshot-updates --batch-mode -pl modules/openapi-generator test -Dtest=TypeScriptAxiosClientCodegenTest -Dsurefire.rerunFailingTestsCount=0 -Dorg.slf4j.simpleLogger.defaultLogLevel=error > /tmp/unit.log 2>&1 || code=$?
+          tail -60 /tmp/unit.log
+          if [ "${{ matrix.code }}" = new ]; then exit "$code"; fi
+          test "$code" -ne 0
+          grep -oE 'TypeScriptAxiosClientCodegenTest\.test[A-Za-z]+' /tmp/unit.log | sort -u > /tmp/unit-failed.txt
+          printf '%s\n' TypeScriptAxiosClientCodegenTest.testExplodeQueryParamWithOneOfPrimitives TypeScriptAxiosClientCodegenTest.testParamNamesDoNotClashWithGeneratedCode | diff - /tmp/unit-failed.txt
+
+      - name: Docs and axios samples are up to date
+        if: ${{ !cancelled() && matrix.code == 'new' }}
+        run: |
+          bash bin/utils/export_generator.sh typescript-axios
+          bash bin/generate-samples.sh bin/configs/typescript-axios*.yaml > /tmp/samples.log 2>&1 || { tail -50 /tmp/samples.log; exit 1; }
+          git status --porcelain
+          git --no-pager diff --stat
+          test -z "$(git status --porcelain)"
+
+      - name: Each name, one by one and as a single request object
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/names && cd /tmp/names
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund axios@1 typescript@5 @types/node@20
+          npm ls axios typescript
+          cat > run.js <<'EOF'
+          const [name, kind, mode] = process.argv.slice(2);
+          const dir = `./${name}-${kind}-${mode}`;
+          const source = require('fs').readFileSync(`${dir}/api.ts`, 'utf8');
+          const key = new RegExp(`\\b_${name}\\b`).test(source) ? `_${name}` : name;
+          if (key !== name) { console.log(`  TEST ERROR: param was renamed to ${key}`); process.exit(1); }
+          const single = source.includes('requestParameters');
+          if (single !== (mode === 'single')) { console.log('  TEST ERROR: generated code is in the wrong mode'); process.exit(1); }
+          const axios = require('axios');
+          const base = 'https://right.example/run';
+          const value = {query: 'VALUE', optional: undefined, header: ['A', 'B'], object: {a: 'VALUE'}}[kind];
+          const want = {query: `${base}?${name}=VALUE`, optional: base, header: `${base} A,B`, object: `${base}?a=VALUE`}[kind];
+          let seen;
+          const adapter = async (config) => {
+            seen = kind === 'header' ? `${config.url} ${config.headers.get(name)}` : config.url;
+            return {data: null, status: 200, statusText: 'OK', headers: {}, config};
+          };
+          (async () => {
+            const {DefaultApi, DefaultApiFactory} = require(`${dir}/dist/api.js`);
+            const arg = mode === 'single' ? {[key]: value} : value;
+            let ok = true;
+            for (const [label, make] of [['class', (i) => new DefaultApi(undefined, 'https://right.example', i)],
+                                         ['factory', (i) => DefaultApiFactory(undefined, 'https://right.example', i)]]) {
+              seen = undefined;
+              let error = '';
+              try { await make(axios.create({adapter})).run(arg); } catch (e) { error = `${e.name}: ${e.message}`; }
+              if (seen !== want) ok = false;
+              console.log(`  ${label}: ts name ${key}, request ${seen} ${error}`);
+            }
+            process.exit(ok ? 0 : 1);
+          })().catch((e) => { console.log(`  ${e.name}: ${e.message}`); process.exit(1); });
+          EOF
+          total=0
+          : > failed.txt
+          for case in configuration-query baseOptions-query basePath-query axios-query globalAxios-query headersFromBaseOptions-query operationServerMap-query operationServerMap-optional \
+                      mapped-header key-object value-object tags-header filter-object mapped-query key-query value-query; do
+            name="${case%-*}" kind="${case#*-}"
+            required=true
+            case "$kind" in
+              optional) where=query schema='{type: string}' required=false ;;
+              query) where=query schema='{type: string}' ;;
+              header) where=header schema='{type: array, items: {type: string}}' ;;
+              object) where=query schema='{$ref: "#/components/schemas/Filter"}' ;;
+            esac
+            for mode in positional single; do
+              dir="$case-$mode"
+              cat > "$dir.yaml" <<EOF
+          openapi: 3.0.1
+          info: {title: t, version: 1.0.0}
+          paths:
+            /run:
+              get:
+                operationId: run
+                parameters:
+                  - {name: $name, in: $where, required: $required, schema: $schema}
+                responses:
+                  '200': {description: OK}
+          components:
+            schemas:
+              Filter: {type: object, properties: {a: {type: string}}}
+          EOF
+              option=(); if [ "$mode" = single ]; then option=(--additional-properties=useSingleRequestParameter=true); fi
+              java -jar "$GITHUB_WORKSPACE/modules/openapi-generator-cli/target/openapi-generator-cli.jar" generate -g typescript-axios -i "$dir.yaml" -o "$dir" "${option[@]}" > "$dir.log" 2>&1 || { tail -30 "$dir.log"; exit 1; }
+              echo "== $dir"
+              total=$((total+2))
+              if npx tsc --target ES2020 --module commonjs --moduleResolution node --lib es2020,dom --types node --noImplicitAny --skipLibCheck --outDir "$dir/dist" "$dir/index.ts"; then echo "  types: ok"; else echo "  types: BROKEN"; echo "$dir types" >> failed.txt; fi
+              if node run.js "$name" "$kind" "$mode"; then echo "  run: ok"; else echo "  run: BROKEN"; echo "$dir run" >> failed.txt; fi
+            done
+          done
+          echo "broken: $(wc -l < failed.txt) of $total"
+          : > expected.txt
+          if [ "${{ matrix.code }}" = old ]; then
+          for case in mapped-header key-object value-object; do
+            for mode in positional single; do echo "$case-$mode types"; echo "$case-$mode run"; done
+          done > expected.txt
+            cat >> expected.txt <<'EOF'
+          configuration-query-positional types
+          configuration-query-single types
+          baseOptions-query-positional types
+          baseOptions-query-positional run
+          baseOptions-query-single types
+          baseOptions-query-single run
+          basePath-query-positional run
+          axios-query-positional types
+          axios-query-positional run
+          globalAxios-query-positional types
+          globalAxios-query-single types
+          headersFromBaseOptions-query-positional types
+          headersFromBaseOptions-query-positional run
+          headersFromBaseOptions-query-single types
+          headersFromBaseOptions-query-single run
+          operationServerMap-query-positional types
+          operationServerMap-query-single types
+          operationServerMap-optional-positional types
+          operationServerMap-optional-positional run
+          operationServerMap-optional-single types
+          operationServerMap-optional-single run
+          EOF
+          fi
+          echo "difference to the expected list (none = as expected):"
+          diff <(sort expected.txt) <(sort failed.txt) && echo "none"
+
+      - name: Operation names, with separate arguments and as a single request object
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/ops && cd /tmp/ops
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund axios@1 typescript@5 @types/node@20
+          npm ls axios typescript
+          cat > run.js <<'EOF'
+          const [dir, method] = process.argv.slice(2);
+          const axios = require('axios');
+          let seen;
+          const adapter = async (config) => {
+            seen = config.url;
+            return {data: null, status: 200, statusText: 'OK', headers: {}, config};
+          };
+          (async () => {
+            const {DefaultApi, DefaultApiFactory} = require(`./${dir}/dist/api.js`);
+            const arg = dir.endsWith('single') ? {id: 'VALUE'} : 'VALUE';
+            let ok = true;
+            for (const make of [(i) => new DefaultApi(undefined, 'https://right.example', i),
+                                (i) => DefaultApiFactory(undefined, 'https://right.example', i)]) {
+              seen = undefined;
+              let error = '';
+              try { await make(axios.create({adapter}))[method](arg); } catch (e) { error = `${e.name}: ${e.message}`; }
+              if (seen !== 'https://right.example/run?id=VALUE') ok = false;
+              console.log(`  request ${seen} ${error}`);
+            }
+            process.exit(ok ? 0 : 1);
+          })().catch((e) => { console.log(`  ${e.name}: ${e.message}`); process.exit(1); });
+          EOF
+          : > result.txt
+          for name in listPets baseOptions globalAxios headersFromBaseOptions operationServerMap configuration basePath axios; do
+            for mode in positional single; do
+              dir="$name-$mode"
+              cat > "$dir.yaml" <<EOF
+          openapi: 3.0.1
+          info: {title: t, version: 1.0.0}
+          paths:
+            /run:
+              get:
+                operationId: $name
+                parameters:
+                  - {name: id, in: query, required: true, schema: {type: string}}
+                responses:
+                  '200': {description: OK}
+          EOF
+              option=(); if [ "$mode" = single ]; then option=(--additional-properties=useSingleRequestParameter=true); fi
+              java -jar "$GITHUB_WORKSPACE/modules/openapi-generator-cli/target/openapi-generator-cli.jar" generate -g typescript-axios -i "$dir.yaml" -o "$dir" "${option[@]}" > "$dir.log" 2>&1 || { tail -30 "$dir.log"; exit 1; }
+              echo "== $dir"
+              method="$(sed -nE 's/^    public ([A-Za-z_]+)\(.*/\1/p' "$dir/api.ts")"
+              test -n "$method"
+              types=ok; npx tsc --target ES2020 --module commonjs --moduleResolution node --lib es2020,dom --types node --noImplicitAny --skipLibCheck --outDir "$dir/dist" "$dir/index.ts" || types=BROKEN
+              run=ok; node run.js "$dir" "$method" || run=BROKEN
+              echo "$dir: method $method, types $types, run $run" >> result.txt
+            done
+          done
+          echo "RESULT ${{ matrix.code }}"
+          cat result.txt
+          for name in listPets baseOptions globalAxios headersFromBaseOptions operationServerMap; do
+            for mode in positional single; do grep -qx "$name-$mode: method $name, types ok, run ok" result.txt || { echo "MISSING $name-$mode"; exit 1; }; done
+          done
+
+      - name: Switches and own templates, with all login kinds, a form and a body (types and real calls)
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/switches && cd /tmp/switches
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund axios@1 aws4-axios@3 form-data@4 typescript@5 @types/node@20
+          npm ls axios aws4-axios typescript
+          cat > clash.yaml <<'EOF'
+          openapi: 3.0.1
+          info: {title: t, version: 1.0.0}
+          security: [{keyHeader: []}, {keyQuery: []}, {basic: []}, {bearer: []}, {oauth: [read]}]
+          paths:
+            /form:
+              post:
+                operationId: sendForm
+                requestBody:
+                  content:
+                    multipart/form-data:
+                      schema:
+                        type: object
+                        properties:
+                          configuration: {type: string}
+                          baseOptions: {type: string}
+                          globalAxios: {type: string}
+                          file: {type: string, format: binary}
+                responses:
+                  '200': {description: OK}
+            /body:
+              post:
+                operationId: sendBody
+                parameters:
+                  - {name: configuration, in: query, schema: {type: string}}
+                  - {name: baseOptions, in: query, schema: {type: string}}
+                  - {name: basePath, in: query, schema: {type: string}}
+                  - {name: axios, in: query, schema: {type: string}}
+                  - {name: globalAxios, in: query, schema: {type: string}}
+                  - {name: headersFromBaseOptions, in: query, schema: {type: string}}
+                  - {name: operationServerMap, in: query, schema: {type: string}}
+                  - {name: key, in: query, schema: {$ref: '#/components/schemas/Filter'}}
+                  - {name: value, in: query, schema: {$ref: '#/components/schemas/Filter'}}
+                  - {name: mapped, in: header, schema: {type: array, uniqueItems: true, items: {type: string}}}
+                requestBody:
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/Filter'}
+                responses:
+                  '200': {description: OK}
+          components:
+            securitySchemes:
+              keyHeader: {type: apiKey, in: header, name: X-Key}
+              keyQuery: {type: apiKey, in: query, name: api_key}
+              basic: {type: http, scheme: basic}
+              bearer: {type: http, scheme: bearer}
+              oauth: {type: oauth2, flows: {implicit: {authorizationUrl: 'https://right.example/auth', scopes: {read: r}}}}
+            schemas:
+              Filter: {type: object, properties: {a: {type: string}}}
+          EOF
+          sed -E 's/name: (configuration|baseOptions|basePath|axios|globalAxios|headersFromBaseOptions|operationServerMap|key|value|mapped),/name: plain_\1,/; s/^( +)(configuration|baseOptions|globalAxios): \{type: string\}/\1plain_\2: {type: string}/' clash.yaml > plain.yaml
+          test "$(grep -c plain_ plain.yaml)" -eq 13
+          cat > run.js <<'EOF'
+          const [dir] = process.argv.slice(2);
+          const assert = require('assert');
+          const axios = require('axios');
+          const {DefaultApi, DefaultApiFactory, Configuration} = require(`./${dir}/dist/index.js`);
+          const plain = dir.startsWith('plain');
+          const inSpec = (n) => plain ? `plain_${n}` : n;
+          const inCode = (n) => plain ? 'plain' + n[0].toUpperCase() + n.slice(1) : n;
+          const order = (names) => names.map(inCode);
+          class Form extends FormData {}
+          const configuration = () => new Configuration({
+            apiKey: (name) => `k-${name}`, username: 'u', password: 'p', accessToken: 't',
+            baseOptions: {headers: {'X-Base': 'b'}}, formDataCtor: Form,
+            awsv4: {credentials: {accessKeyId: 'a', secretAccessKey: 'b'}},
+          });
+          let seen;
+          const adapter = async (config) => { seen = config; return {data: null, status: 200, statusText: 'OK', headers: {}, config}; };
+          const call = (api, method, names, values) => dir.endsWith('useSingleRequestParameter')
+            ? api[method](Object.fromEntries(names.map((n, i) => [n, values[i]]))) : api[method](...values);
+          (async () => {
+            for (const make of [(c, i) => new DefaultApi(c, 'https://right.example', i), (c, i) => DefaultApiFactory(c, 'https://right.example', i)]) {
+              const api = make(configuration(), axios.create({adapter}));
+              const strings = ['configuration', 'baseOptions', 'basePath', 'axios', 'globalAxios', 'headersFromBaseOptions', 'operationServerMap'];
+              await call(api, 'sendBody', [...order([...strings, 'key', 'value', 'mapped']), 'filter'],
+                [...strings.map((n) => `v-${n}`), {k1: 'x'}, {v1: 'y'}, new Set(['A', 'B']), {a: 'body'}]);
+              const url = new URL(seen.url);
+              assert.strictEqual(url.origin + url.pathname, 'https://right.example/body');
+              assert.deepStrictEqual(Object.fromEntries(url.searchParams),
+                {api_key: 'k-api_key', ...Object.fromEntries(strings.map((n) => [inSpec(n), `v-${n}`])), k1: 'x', v1: 'y'});
+              assert.strictEqual(seen.headers.get(inSpec('mapped')), 'A,B');
+              assert.strictEqual(seen.headers.get('X-Key'), 'k-X-Key');
+              assert.strictEqual(seen.headers.get('X-Base'), 'b');
+              assert.strictEqual(seen.headers.get('Authorization'), 'Bearer t');
+              assert.deepStrictEqual(seen.auth, {username: 'u', password: 'p'});
+              assert.strictEqual(seen.data, '{"a":"body"}');
+              const form = ['configuration', 'baseOptions', 'globalAxios'];
+              await call(api, 'sendForm', [...order(form), 'file'], [...form.map((n) => `f-${n}`), new Blob(['x'])]);
+              assert.ok(seen.data instanceof Form);
+              assert.deepStrictEqual(form.map((n) => seen.data.get(inSpec(n))), form.map((n) => `f-${n}`));
+            }
+            const signing = axios.interceptors.request.handlers.length > 0;
+            assert.strictEqual(signing, dir.endsWith('withAWSV4Signature'));
+          })().catch((e) => { console.log(`  ${e.name}: ${e.message}`); process.exit(1); });
+          EOF
+          for own in api apiInner; do mkdir "own-$own"; git -C "$GITHUB_WORKSPACE" show "HEAD~2:$TEMPLATES/$own.mustache" > "own-$own/$own.mustache"; done
+          : > result.txt
+          for spec in plain clash; do
+            for switch in default withAWSV4Signature=true withNodeImports=true withSeparateModelsAndApi=true,apiPackage=api,modelPackage=model withInterfaces=true useSingleRequestParameter=true own-api own-apiInner; do
+              dir="$spec-${switch%%=*}"
+              case "$switch" in default) option=() ;; own-*) option=(-t "$switch") ;; *) option=("--additional-properties=$switch") ;; esac
+              java -jar "$GITHUB_WORKSPACE/modules/openapi-generator-cli/target/openapi-generator-cli.jar" generate -g typescript-axios -i "$spec.yaml" -o "$dir" "${option[@]}" > "$dir.log" 2>&1 || { tail -30 "$dir.log"; exit 1; }
+              echo "== $dir"
+              types=ok; npx tsc --target ES2020 --module commonjs --moduleResolution node --esModuleInterop --lib es2020,dom --types node --noImplicitAny --skipLibCheck --outDir "$dir/dist" "$dir/index.ts" || types=BROKEN
+              run=ok; node run.js "$dir" || run=BROKEN
+              echo "$dir: types $types, run $run" >> result.txt
+            done
+          done
+          grep -q 'setAWS4SignatureInterceptor(' clash-withAWSV4Signature/api.ts
+          test -n "$(find clash-withSeparateModelsAndApi/api -name '*.ts')"
+          echo "RESULT ${{ matrix.code }}"
+          cat result.txt
+          # harmless names always work, also with an own copy of one template
+          test "$(grep -c '^plain-.*: types ok, run ok$' result.txt)" -eq 8
+          # own-apiInner is the old template, so the clash stays there
+          if [ "${{ matrix.code }}" = new ]; then
+            test "$(grep '^clash-' result.txt | grep -v '^clash-own-apiInner' | grep -c ': types ok, run ok$')" -eq 7
+            grep -q '^clash-own-apiInner: types BROKEN' result.txt
+          else
+            test "$(grep -c '^clash-.*: types BROKEN' result.txt)" -eq 8
+          fi
