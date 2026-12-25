@@ -1,0 +1,332 @@
+name: python number enums check
+
+on:
+  push:
+    branches:
+      - ci-check/python-number-enums-4
+
+permissions:
+  contents: read
+
+env:
+  # master, the code from before the change
+  OLD_SHA: bd6ab8a7ef229d4f08a193738ce0496e04bc40f7
+
+jobs:
+  check:
+    name: ${{ matrix.part }}, ${{ matrix.code }} code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [old, new]
+        part: [unit tests, samples, clients, huge numbers, sample tests]
+        exclude:
+          - {code: old, part: samples}
+    env:
+      CODE: ${{ matrix.code }}
+      GENERATOR: modules/openapi-generator/src/main/java/org/openapitools/codegen/languages/PythonClientCodegen.java
+      TEMPLATE: modules/openapi-generator/src/main/resources/python/model_enum.mustache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          java-version: 11
+          distribution: temurin
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: |
+            3.11
+            3.14
+
+      - name: Which code
+        run: |
+          git log --oneline -3
+          if [ "$CODE" = old ]; then
+            git checkout "$OLD_SHA" -- "$GENERATOR" "$TEMPLATE"
+          fi
+          grep -c X_PY_ENUM_IS_FLOAT "$GENERATOR" || true
+
+      - name: Get Maven (the download server sometimes answers 429)
+        if: matrix.part != 'sample tests'
+        run: for i in 1 2 3 4 5 6; do ./mvnw --version && exit 0; sleep 60; done; exit 1
+
+      - name: Build the CLI
+        if: matrix.part != 'sample tests'
+        run: |
+          ./mvnw --no-snapshot-updates --batch-mode --quiet install -DskipTests -Dmaven.javadoc.skip=true -Dorg.slf4j.simpleLogger.defaultLogLevel=error
+          cp modules/openapi-generator-cli/target/openapi-generator-cli.jar /tmp/cli.jar
+
+      - name: Unit tests of the Python generators (with the old code exactly the new test must fail)
+        if: matrix.part == 'unit tests'
+        run: |
+          code=0
+          ./mvnw --no-snapshot-updates --batch-mode -pl modules/openapi-generator test '-Dtest=*Python*Test' -Dsurefire.rerunFailingTestsCount=0 -Dorg.slf4j.simpleLogger.defaultLogLevel=error > /tmp/unit.log 2>&1 || code=$?
+          grep -E 'Tests run:|FAILURE|ERROR\]   ' /tmp/unit.log | tail -40
+          if [ "$CODE" = new ]; then exit "$code"; fi
+          test "$code" -ne 0
+          grep -E '^\[ERROR\] +Python[A-Za-z0-9]*Test\.test' /tmp/unit.log | grep -oE 'Python[A-Za-z0-9]*Test\.test[A-Za-z0-9]+' | sort -u > /tmp/unit-failed.txt
+          echo PythonClientCodegenTest.testNumberEnumsWithFractions | diff - /tmp/unit-failed.txt
+          echo "as expected"
+
+      - name: The samples are what the generator writes
+        if: matrix.part == 'samples'
+        run: |
+          for f in $(git ls-files 'samples/openapi3/client/petstore/python*/petstore_api/models/type.py' | grep -v pydantic-v1); do
+            git show "$OLD_SHA:$f" > "$f"
+          done
+          git status --porcelain
+          test "$(git status --porcelain | wc -l)" = 7
+          bash bin/generate-samples.sh bin/configs/python*.yaml > /tmp/samples.log 2>&1 || { tail -50 /tmp/samples.log; exit 1; }
+          git status --porcelain
+          git --no-pager diff --stat
+          test -z "$(git status --porcelain)"
+
+      - name: Generate clients and a server from a spec with number enums
+        if: matrix.part == 'clients'
+        run: |
+          mkdir -p /tmp/enums && cd /tmp/enums
+          cat > check.yaml <<'EOF'
+          openapi: 3.0.3
+          info: {title: t, version: 1.0.0}
+          paths:
+            /items:
+              get:
+                operationId: listItems
+                parameters:
+                  - {name: scale, in: query, required: true, schema: {$ref: '#/components/schemas/Scale'}}
+                responses:
+                  '200':
+                    description: OK
+                    content:
+                      application/json:
+                        schema: {type: array, items: {$ref: '#/components/schemas/Scale'}}
+              post:
+                operationId: addItem
+                requestBody:
+                  required: true
+                  content:
+                    application/json:
+                      schema: {$ref: '#/components/schemas/Item'}
+                responses:
+                  '201': {description: Created}
+            /items/{scale}:
+              get:
+                operationId: getItem
+                parameters:
+                  - {name: scale, in: path, required: true, schema: {$ref: '#/components/schemas/Scale'}}
+                responses:
+                  '204': {description: OK}
+          components:
+            schemas:
+              Scale: {type: number, enum: [0.25, 0.5, 1, 2]}
+              Negative: {type: number, format: float, enum: [-1.5, -1]}
+              Tiny: {type: number, format: double, enum: [1.0e-7, 1]}
+              Named: {type: number, enum: [0.5, 1], x-enum-varnames: [Half, One]}
+              NullableScale: {type: number, nullable: true, enum: [0.5, null]}
+              Big: {type: number, enum: [1.0e+3, 2], x-enum-varnames: [Thousand, Two]}
+              Dots: {type: number, enum: [2.0, 0.5]}
+              Preset: {type: number, enum: [0.5, 1], default: 0.5}
+              Whole: {type: number, enum: [1, 2.0]}
+              Ints: {type: integer, enum: [1, -2]}
+              Texts: {type: string, enum: ['0.5', '1']}
+              Item:
+                type: object
+                properties:
+                  scale: {$ref: '#/components/schemas/Scale'}
+                  scales: {type: array, items: {$ref: '#/components/schemas/Scale'}}
+                  inline: {type: number, enum: [0.5, 1]}
+              Defaults:
+                type: object
+                properties:
+                  start: {$ref: '#/components/schemas/Preset'}
+          EOF
+          cat > odd.yaml <<'EOF'
+          openapi: 3.0.3
+          info: {title: t, version: 1.0.0}
+          paths: {}
+          components:
+            schemas:
+              Flags: {type: boolean, enum: [true, false]}
+              Untyped: {enum: [0.5, 1]}
+              Mixed: {enum: [a, 0.5, true, null]}
+          EOF
+          for g in python python-pydantic-v1 python-fastapi; do
+            java -jar /tmp/cli.jar generate -g "$g" -i check.yaml -o "$g" > "$g.log" 2>&1 || { tail -30 "$g.log"; exit 1; }
+            java -jar /tmp/cli.jar generate -g "$g" -i odd.yaml -o "odd-$g" > "odd-$g.log" 2>&1 || { tail -30 "odd-$g.log"; exit 1; }
+          done
+          java -jar /tmp/cli.jar generate -g python -i check.yaml -o decimal --additional-properties=mapNumberTo=Decimal > decimal.log 2>&1 || { tail -30 decimal.log; exit 1; }
+          echo "== enum classes"
+          grep -rnE '^class .*Enum\)|^    [A-Za-z0-9_]+ = ' --include='*.py' python/openapi_client/models python-pydantic-v1/openapi_client/models python-fastapi/src/openapi_server/models decimal/openapi_client/models | grep -vE 'model_config|additional_properties|: ' | sort
+          echo "== odd values, to compare old and new by reading"
+          grep -rnE '^class .*Enum\)|^    [A-Za-z0-9_]+ = ' --include='*.py' odd-* | sort
+          if grep -n 'float, Enum' odd-python/openapi_client/models/flags.py odd-python/openapi_client/models/mixed.py; then exit 1; fi
+          if grep -rn 'float, Enum' python-pydantic-v1 python-fastapi odd-python-pydantic-v1 odd-python-fastapi; then exit 1; fi
+          echo "== every generated file, to compare old and new by reading"
+          find python python-pydantic-v1 python-fastapi decimal odd-python odd-python-pydantic-v1 odd-python-fastapi -type f | sort | xargs sha256sum | cut -c1-16,65-
+
+      - name: Huge numbers in a spec
+        if: matrix.part == 'huge numbers'
+        run: |
+          mkdir -p /tmp/huge && cd /tmp/huge
+          python3 - <<'EOF'
+          for name, values in (
+              ('whole', '1, 1' + '0' * 200000),
+              ('fraction', '1, 0.' + '1' * 200000),
+              ('text', "'" + '0.5' * 900000 + "'"),
+              ('many', ', '.join(str(i) for i in range(1, 5001))),
+              ('many_and_one', ', '.join(str(i) for i in range(1, 5001)) + ', 0.5'),
+              ('over_the_limit', '1, 0.' + '1' * 5000000),
+          ):
+              kind = 'string' if name == 'text' else 'number'
+              with open(f'{name}.yaml', 'w') as f:
+                  f.write('openapi: 3.0.3\ninfo: {title: t, version: 1.0.0}\npaths: {}\ncomponents:\n  schemas:\n    Scale: {type: ' + kind + ', enum: [' + values + ']}\n')
+          EOF
+          for name in whole fraction text many many_and_one over_the_limit; do
+            code=0; start=$(date +%s)
+            timeout 300 java -jar /tmp/cli.jar generate -g python -i "$name.yaml" -o "$name" > "$name.log" 2>&1 || code=$?
+            echo "$name: exit $code after $(( $(date +%s) - start )) s"
+            grep -h '^class ' "$name"/openapi_client/models/scale.py || tail -c 600 "$name.log"
+            if [ "$name" != text ]; then test "$code" != 124; fi
+          done
+
+      - name: Use them
+        if: matrix.part == 'clients'
+        run: |
+          cd /tmp/enums/python
+          cat > use.py <<'EOF'
+          import copy, http.server, importlib.metadata, json, os, pickle, sys, threading
+          from decimal import Decimal
+          sys.path.insert(0, os.getcwd())
+          import openapi_client as client
+          from openapi_client import models
+          new = os.environ['CODE'] == 'new'
+          bad = 0
+
+          def check(label, got, want):
+              global bad
+              # repr, because 1 == 1.0
+              right = repr(got) == repr(want)
+              bad += not right
+              print('ok  ' if right else 'BAD ', label, '->', repr(got), '' if right else f'expected {want!r}')
+
+          def attempt(call):
+              try:
+                  return call()
+              except ValueError as e:
+                  return type(e).__name__
+
+          print('Python', sys.version.split()[0], 'pydantic', importlib.metadata.version('pydantic'))
+          for name, values in [
+              ('Scale', [0.25, 0.5, 1, 2]),
+              ('Negative', [-1.5, -1]),
+              ('Tiny', [1e-07, 1]),
+              ('Named', [0.5, 1]),
+              ('NullableScale', [0.5]),
+              ('Dots', [2.0, 0.5]),
+              ('Preset', [0.5, 1]),
+              ('Big', [1000, 2]),
+              ('Whole', [1, 2]),
+              ('Ints', [1, -2]),
+              ('Texts', ['0.5', '1']),
+          ]:
+              cls = getattr(client, name)
+              members = list(cls.__members__.values())
+              check(name, [m.value for m in members], values if new or name == 'Texts' else [int(v) for v in values])
+              check(name + ' base', cls.__mro__[1].__name__, 'str' if name == 'Texts' else 'float' if new and any(v % 1 for v in values) or new and name == 'Dots' else 'int')
+              for value in values:
+                  check(f'{name}({value!r}) is found', attempt(lambda: cls(value).name) != 'ValueError', new or name == 'Texts' or value == int(value))
+              check(name + ' copies', [copy.deepcopy(m) is m and pickle.loads(pickle.dumps(m)) is m for m in members], [True] * len(members))
+
+          Scale, Item = client.Scale, client.Item
+          half, quarter, one = Scale.NUMBER_0_DOT_5, Scale.NUMBER_0_DOT_25, Scale.NUMBER_1
+          check('one == 1', one == 1, True)
+          check('Scale("x")', attempt(lambda: Scale('x')), 'ValueError')
+
+          # what a model takes for the whole member, the same with the old and the new code
+          for given in (1, 1.0, '1', '1.0', ' 1 ', b'1', True, Decimal(1), one):
+              check(f'Item(scale={given!r})', attempt(lambda: Item(scale=given).scale.value), 1)
+          for given in ('x', '', 'nan', b'x', 3, '3', [1], {}):
+              check(f'Item(scale={given!r})', attempt(lambda: Item(scale=given).scale.value), 'ValidationError')
+          for given in (0.5, '0.5', Decimal('0.5')):
+              check(f'Item(scale={given!r})', attempt(lambda: Item(scale=given).scale.value), 0.5 if new else 'ValidationError')
+          check('a string of 5 MB', attempt(lambda: Item(scale='1' * 5000000).scale.value), 'ValidationError')
+
+          item = Item(scale=half, scales=[quarter, one], inline=0.5)
+          want_body = {'scale': 0.5, 'scales': [0.25, 1], 'inline': 0.5} if new else {'scale': 0, 'scales': [0, 1], 'inline': 0.5}
+          check('to_json', json.loads(item.to_json()), want_body)
+          print('     model_dump_json, not used by the client:', item.model_dump_json())
+          check('from_json', attempt(lambda: [s.value for s in Item.from_json('{"scales": [2, 0.5, 1.0]}').scales]), [2, 0.5, 1] if new else 'ValidationError')
+          check('default', client.Defaults().start.value, 0.5 if new else 0)
+
+          seen = []
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def answer(self, status, body):
+                  self.send_response(status)
+                  self.send_header('Content-Type', 'application/json')
+                  self.send_header('Content-Length', str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def do_GET(self):
+                  seen.append(self.path)
+                  self.answer(200, b'[0.25, 0.5, 1]') if '?' in self.path else self.answer(204, b'')
+              def do_POST(self):
+                  seen.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                  self.answer(201, b'')
+              def log_message(self, *args):
+                  pass
+
+          server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          api = client.DefaultApi(client.ApiClient(client.Configuration(host=f'http://127.0.0.1:{server.server_port}')))
+          for member, text in ((half, '0.5' if new else '0'), (one, '1')):
+              try:
+                  answer = [s.value for s in api.list_items(scale=member)]
+              except Exception as e:
+                  answer = 'error'
+                  print('    ', type(e).__name__, str(e).strip().replace('\n', ' ')[:150])
+              check('query', seen.pop(), f'/items?scale={text}')
+              check('response', answer, [0.25, 0.5, 1] if new else 'error')
+              api.get_item(member)
+              check('path', seen.pop(), f'/items/{text}')
+          api.add_item(item)
+          check('body', seen.pop(), want_body)
+          server.shutdown()
+          print('not as expected:', bad)
+          sys.exit(1 if bad else 0)
+          EOF
+          failed=0
+          for v in 3.11 3.14; do
+            "python$v" -m venv "/tmp/client-$v"
+            "/tmp/client-$v/bin/pip" install -q -r requirements.txt
+            "/tmp/client-$v/bin/python" use.py || failed=1
+          done
+          # the oldest pydantic that the client allows
+          python3.11 -m venv /tmp/client-oldest
+          /tmp/client-oldest/bin/pip install -q -r requirements.txt 'pydantic==2.11.*'
+          /tmp/client-oldest/bin/python use.py || failed=1
+          exit "$failed"
+      - name: The tests of the sample (with the old model exactly the new test must fail)
+        if: matrix.part == 'sample tests'
+        run: |
+          cd samples/openapi3/client/petstore/python
+          if [ "$CODE" = old ]; then git show "$OLD_SHA:./petstore_api/models/type.py" > petstore_api/models/type.py; fi
+          python3.11 -m venv /tmp/sample
+          /tmp/sample/bin/pip install -q -r requirements.txt -r test-requirements.txt
+          code=0
+          /tmp/sample/bin/python -m pytest tests/test_model.py -q -rA > /tmp/sample.log 2>&1 || code=$?
+          tail -70 /tmp/sample.log
+          if [ "$CODE" = new ]; then
+            test "$code" = 0
+            /tmp/sample/bin/python -m mypy
+          else
+            test "$code" = 1
+            grep -oE '^FAILED [^ ]+' /tmp/sample.log | sed 's/.*:://' > /tmp/sample-failed.txt
+            echo test_number_enum_keeps_fractions | diff - /tmp/sample-failed.txt
+            echo "as expected"
+          fi
